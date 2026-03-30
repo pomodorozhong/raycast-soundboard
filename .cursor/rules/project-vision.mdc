@@ -1,0 +1,36 @@
+---
+description: "Vision guardrails for Raycast Soundboard product decisions"
+alwaysApply: false
+---
+
+# Raycast Soundboard Vision Rule
+
+Use this rule as the default decision framework for all product and implementation work in this repository.
+
+## Core Mission
+
+Build the fastest, most reliable local soundboard experience in Raycast: search, trigger, done.
+
+## Priorities
+
+- Optimize for low-latency playback and immediate stop behavior.
+- Keep interactions minimal; target 1-2 actions for common tasks.
+- Preserve local-first behavior for core functionality.
+- Prefer reliability and clarity over feature novelty.
+
+## MVP Scope
+
+- Include: local clip import/management, search/filter playback, favorites/pins, metadata (title/tags/category/file path/volume), optional `stop-all` and `replay-last`.
+- Exclude for MVP: virtual mic routing, built-in recording/editor, cloud sync/team sharing.
+
+## Decision Filter
+
+Before proposing or implementing a feature, confirm:
+
+1. It improves time-to-sound.
+2. It maintains or improves playback reliability.
+3. It does not add unnecessary cognitive/UI complexity.
+4. It aligns with local-first operation.
+5. It is required now (MVP) rather than post-MVP.
+
+If most checks fail, defer or simplify the change.
