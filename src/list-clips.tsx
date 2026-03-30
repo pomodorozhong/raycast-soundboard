@@ -1,4 +1,5 @@
 import { Action, ActionPanel, Icon, List, LocalStorage } from "@raycast/api";
+import { execFile } from "child_process";
 import { readdirSync, statSync } from "fs";
 import { basename, extname, join } from "path";
 import { useEffect, useState } from "react";
@@ -70,6 +71,7 @@ export default function Command() {
           subtitle={clip.folder}
           actions={
             <ActionPanel>
+              <Action title="Play Sound" icon={Icon.Play} onAction={() => playSound(clip.path)} />
               <Action.CopyToClipboard title="Copy File Path" content={clip.path} />
               <Action.OpenWith path={clip.path} />
               <Action title="Refresh Clips" icon={Icon.ArrowClockwise} onAction={loadClips} />
@@ -90,6 +92,10 @@ export default function Command() {
       ))}
     </List>
   );
+}
+
+function playSound(path: string) {
+  execFile("open", [path]);
 }
 
 function parseFolders(value: string) {
