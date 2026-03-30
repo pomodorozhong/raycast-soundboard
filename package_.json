@@ -1,0 +1,60 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "soundboard",
+  "title": "Soundboard",
+  "description": "Instant local sound playback from a searchable list — favorites, tags, and volume per clip.",
+  "icon": "icon.png",
+  "author": "thomas",
+  "categories": ["Media"],
+  "license": "MIT",
+  "commands": [
+    {
+      "name": "soundboard",
+      "title": "Soundboard",
+      "description": "Search and play your local sound clips.",
+      "mode": "view"
+    },
+    {
+      "name": "import-sound-clip",
+      "title": "Import Sound Clip",
+      "description": "Set the folder path where your clips are stored.",
+      "mode": "view"
+    },
+    {
+      "name": "manage-sound-clips",
+      "title": "Manage Sound Clips",
+      "description": "Edit, filter, or remove clips.",
+      "mode": "view"
+    },
+    {
+      "name": "stop-all-audio",
+      "title": "Stop All Audio",
+      "description": "Stop all clips currently playing from Soundboard.",
+      "mode": "no-view"
+    },
+    {
+      "name": "replay-last-clip",
+      "title": "Replay Last Clip",
+      "description": "Play the last clip you triggered from Soundboard.",
+      "mode": "no-view"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "latest"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^1.0.6",
+    "@types/node": "18.18.4",
+    "@types/react": "18.2.27",
+    "eslint": "^8.51.0",
+    "prettier": "^3.0.3",
+    "typescript": "^5.2.2"
+  },
+  "scripts": {
+    "build": "ray build -e dist",
+    "dev": "ray develop",
+    "fix-lint": "ray lint --fix",
+    "lint": "ray lint",
+    "publish": "ray publish"
+  }
+}

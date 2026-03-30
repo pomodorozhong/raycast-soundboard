@@ -15,6 +15,18 @@
       "title": "Open Brand Guidelines",
       "description": "Show your brand's colors, logos, and other assets.",
       "mode": "view"
+    },
+    {
+      "name": "manage-clip-folders",
+      "title": "Manage Clip Folders",
+      "description": "Add folders that store local sound clips.",
+      "mode": "view"
+    },
+    {
+      "name": "list-clips",
+      "title": "List Clips",
+      "description": "Show all .mp3 and .wav files from configured folders.",
+      "mode": "view"
     }
   ],
   "dependencies": {
