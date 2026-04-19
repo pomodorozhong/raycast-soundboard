@@ -1,11 +1,66 @@
-import { Action, ActionPanel, Icon, List, LocalStorage } from "@raycast/api";
-import { execFile } from "child_process";
-import { readdirSync, statSync } from "fs";
+import {
+  Action,
+  ActionPanel,
+  Clipboard,
+  confirmAlert,
+  getPreferenceValues,
+  Icon,
+  List,
+  LocalStorage,
+  Toast,
+  showToast,
+} from "@raycast/api";
+import { execFile, spawn } from "child_process";
+import { existsSync, readdirSync, statSync } from "fs";
 import { basename, extname, join } from "path";
 import { useEffect, useState } from "react";
+import { promisify } from "util";
 
 const CLIP_FOLDERS_KEY = "clip-folders";
+const RELAY_PID_KEY = "mic-relay-pid";
+const RELAY_ORIGINAL_OUTPUT_KEY = "mic-relay-original-output";
 const AUDIO_EXTENSIONS = new Set([".mp3", ".wav"]);
+const VIRTUAL_DEVICE_HINTS = ["blackhole", "loopback", "soundflower", "vb-cable", "background music"];
+
+/** Shown in toasts / thrown errors when setup is wrong (single line). */
+const BLACKHOLE_SETUP_HINT =
+  "BlackHole: brew install blackhole-2ch, or https://existential.audio/blackhole/, run the pkg, allow the system audio driver if prompted, System Settings - Sound - Output must list BlackHole 2ch, set this extension preference to exactly BlackHole 2ch, meeting app mic to BlackHole 2ch, quit and reopen Raycast.";
+
+/** Full steps for the install confirmation dialog. */
+const BLACKHOLE_GUIDE_ALERT = `BlackHole adds a virtual output so macOS can route sound into apps that use a microphone.
+
+1) Install (pick one):
+   • Terminal: brew install blackhole-2ch
+   • Or download: https://existential.audio/blackhole/
+
+2) Open the installer and finish all steps. If macOS blocks the driver, go to System Settings → Privacy & Security and allow it, then retry.
+
+3) System Settings → Sound → Output — confirm “BlackHole 2ch” appears.
+
+4) Raycast → List Clips preferences → Virtual Mic Device Name = exactly BlackHole 2ch
+
+5) Zoom / Meet / etc. → Microphone = BlackHole 2ch
+
+6) Quit and reopen Raycast so SwitchAudioSource sees the new device.`;
+
+/** When BlackHole is installed but CoreAudio still hides it from SwitchAudioSource. */
+const BLACKHOLE_NOT_VISIBLE_GUIDE = `This usually means the BlackHole driver is not loaded yet (not a Raycast bug).
+
+Try in order:
+
+1) Restart your Mac — virtual audio drivers often need a full reboot before they appear.
+
+2) System Settings → Privacy & Security — if you see a blocked system extension from Existential Audio Inc. (or similar), click Allow, then restart again.
+
+3) Open Audio MIDI Setup (Spotlight). If "BlackHole 2ch" is missing there, the driver is not installed. Reinstall from https://existential.audio/blackhole/ using the official .pkg and complete every installer step.
+
+4) If you used Homebrew and the device never appears: run the cask so Apple’s installer runs (then reboot):
+   brew install --cask blackhole-2ch
+   Plain "brew install blackhole-2ch" may not run the same driver installer on your setup.
+
+5) System Settings → Sound → Output — confirm "BlackHole 2ch" is listed. Until it appears here, this extension cannot select it.
+
+6) Quit Raycast completely (Cmd+Q) and reopen after the device shows in Sound.`;
 
 type ClipFile = {
   name: string;
@@ -13,13 +68,23 @@ type ClipFile = {
   folder: string;
 };
 
+type Preferences = {
+  virtualMicDeviceName?: string;
+};
+
+const execFileAsync = promisify(execFile);
+
 export default function Command() {
   const [clips, setClips] = useState<ClipFile[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined);
+  const [inputDevices, setInputDevices] = useState<string[]>([]);
+  const [relayRunning, setRelayRunning] = useState(false);
+  const preferences = getPreferenceValues<Preferences>();
 
   useEffect(() => {
     void loadClips();
+    void refreshRelayState();
   }, []);
 
   async function loadClips() {
@@ -46,6 +111,30 @@ export default function Command() {
     }
   }
 
+  async function refreshRelayState() {
+    const pidRaw = await LocalStorage.getItem<string>(RELAY_PID_KEY);
+    const pid = Number(pidRaw ?? "");
+    if (!Number.isNaN(pid) && pid > 0 && isProcessRunning(pid)) {
+      setRelayRunning(true);
+    } else {
+      setRelayRunning(false);
+      await clearRelayState();
+    }
+
+    const switchAudioSourceBinary = await resolveSwitchAudioSourceBinary();
+    if (!switchAudioSourceBinary) {
+      setInputDevices([]);
+      return;
+    }
+
+    try {
+      const devices = await listInputDevices(switchAudioSourceBinary);
+      setInputDevices(devices);
+    } catch {
+      setInputDevices([]);
+    }
+  }
+
   return (
     <List
       isLoading={isLoading}
@@ -53,6 +142,40 @@ export default function Command() {
       isShowingDetail
       actions={
         <ActionPanel>
+          <ActionPanel.Submenu title="Relay Real Mic to Virtual Mic" icon={Icon.Microphone}>
+            <Action
+              title={relayRunning ? "Relay Running (Current Input)" : "Start Relay (Current Input)"}
+              icon={Icon.Play}
+              onAction={async () => {
+                await startRealMicRelay(preferences.virtualMicDeviceName);
+                await refreshRelayState();
+              }}
+            />
+            {inputDevices.map((inputDeviceName) => (
+              <Action
+                key={inputDeviceName}
+                title={`Start Relay (${inputDeviceName})`}
+                icon={Icon.Microphone}
+                onAction={async () => {
+                  await startRealMicRelay(preferences.virtualMicDeviceName, inputDeviceName);
+                  await refreshRelayState();
+                }}
+              />
+            ))}
+            <Action
+              title="Stop Relay"
+              icon={Icon.Stop}
+              onAction={async () => {
+                await stopRealMicRelay();
+                await refreshRelayState();
+              }}
+            />
+          </ActionPanel.Submenu>
+          <Action
+            title="Reinitialize Virtual Mic"
+            icon={Icon.RotateClockwise}
+            onAction={() => reinitializeVirtualMic(preferences.virtualMicDeviceName)}
+          />
           <Action title="Refresh Clips" icon={Icon.ArrowClockwise} onAction={loadClips} />
         </ActionPanel>
       }
@@ -71,12 +194,52 @@ export default function Command() {
           subtitle={clip.folder}
           actions={
             <ActionPanel>
-              <Action title="Play Sound" icon={Icon.Play} onAction={() => playSound(clip.path)} />
+              <ActionPanel.Submenu title="Relay Real Mic to Virtual Mic" icon={Icon.Microphone}>
+                <Action
+                  title={relayRunning ? "Relay Running (Current Input)" : "Start Relay (Current Input)"}
+                  icon={Icon.Play}
+                  onAction={async () => {
+                    await startRealMicRelay(preferences.virtualMicDeviceName);
+                    await refreshRelayState();
+                  }}
+                />
+                {inputDevices.map((inputDeviceName) => (
+                  <Action
+                    key={inputDeviceName}
+                    title={`Start Relay (${inputDeviceName})`}
+                    icon={Icon.Microphone}
+                    onAction={async () => {
+                      await startRealMicRelay(preferences.virtualMicDeviceName, inputDeviceName);
+                      await refreshRelayState();
+                    }}
+                  />
+                ))}
+                <Action
+                  title="Stop Relay"
+                  icon={Icon.Stop}
+                  onAction={async () => {
+                    await stopRealMicRelay();
+                    await refreshRelayState();
+                  }}
+                />
+              </ActionPanel.Submenu>
+              <Action
+                title="Play Through Virtual Mic"
+                icon={Icon.Microphone}
+                onAction={() => playThroughVirtualMic(clip.path, preferences.virtualMicDeviceName)}
+              />
+              <Action
+                title="Reinitialize Virtual Mic"
+                icon={Icon.RotateClockwise}
+                onAction={() => reinitializeVirtualMic(preferences.virtualMicDeviceName)}
+              />
+              <Action.ToggleQuickLook title="Play Sound" icon={Icon.Play} />
               <Action.CopyToClipboard title="Copy File Path" content={clip.path} />
               <Action.OpenWith path={clip.path} />
               <Action title="Refresh Clips" icon={Icon.ArrowClockwise} onAction={loadClips} />
             </ActionPanel>
           }
+          quickLook={{ path: clip.path }}
           detail={
             <List.Item.Detail
               metadata={
@@ -94,8 +257,582 @@ export default function Command() {
   );
 }
 
-function playSound(path: string) {
-  execFile("open", [path]);
+async function showDetailedError(title: string, body: string) {
+  await confirmAlert({
+    title,
+    message: body,
+    primaryAction: { title: "OK" },
+    dismissAction: {
+      title: "Copy details",
+      onAction: () => {
+        void Clipboard.copy(body);
+      },
+    },
+  });
+}
+
+async function playThroughVirtualMic(filePath: string, virtualMicDeviceName?: string) {
+  const deviceName = (virtualMicDeviceName ?? "").trim();
+  if (!deviceName) {
+    await showDetailedError(
+      "Set virtual mic device name",
+      "Open List Clips extension preferences and set Virtual Mic Device Name (e.g. BlackHole 2ch).",
+    );
+    return;
+  }
+
+  const switchAudioSourceBinary = await resolveSwitchAudioSourceBinary();
+  if (!switchAudioSourceBinary) {
+    await showDetailedError(
+      "SwitchAudioSource not installed",
+      "Install switchaudio-osx, then quit and reopen Raycast so PATH updates.\n\nTerminal:\nbrew install switchaudio-osx",
+    );
+    return;
+  }
+
+  const toast = await showToast({
+    style: Toast.Style.Animated,
+    title: "Playing through virtual mic...",
+  });
+
+  let originalOutput = "";
+  let switched = false;
+
+  try {
+    const { targetDeviceName, usedFallback } = await resolveTargetOutputDeviceName(switchAudioSourceBinary, deviceName);
+    originalOutput = (await runCommand(switchAudioSourceBinary, ["-c", "-t", "output"])).trim();
+    await runCommand(switchAudioSourceBinary, ["-s", targetDeviceName, "-t", "output"]);
+    switched = true;
+
+    await playAudioFile(filePath);
+
+    toast.style = Toast.Style.Success;
+    toast.title = "Playback finished";
+    toast.message = usedFallback
+      ? `Using detected device: ${targetDeviceName}`
+      : targetDeviceName;
+  } catch (error) {
+    await toast.hide();
+    await showDetailedError("Virtual mic playback failed", getErrorMessage(error));
+  } finally {
+    if (switched && originalOutput) {
+      try {
+        await runCommand(switchAudioSourceBinary, ["-s", originalOutput, "-t", "output"]);
+      } catch {
+        // Ignore restore failures and keep the main result visible.
+      }
+    }
+  }
+}
+
+async function reinitializeVirtualMic(virtualMicDeviceName?: string) {
+  const deviceName = (virtualMicDeviceName ?? "").trim();
+  if (!deviceName) {
+    await showDetailedError(
+      "Set virtual mic device name",
+      `Open List Clips extension preferences and set Virtual Mic Device Name (e.g. BlackHole 2ch).\n\n${BLACKHOLE_SETUP_HINT}`,
+    );
+    return;
+  }
+
+  const switchAudioSourceBinary = await resolveSwitchAudioSourceBinary();
+  if (!switchAudioSourceBinary) {
+    await showDetailedError(
+      "SwitchAudioSource not installed",
+      "Install switchaudio-osx, then quit and reopen Raycast so PATH updates.\n\nTerminal:\nbrew install switchaudio-osx",
+    );
+    return;
+  }
+
+  let outputs = await listOutputDevices(switchAudioSourceBinary);
+
+  if (!hasVirtualAudioOutput(outputs)) {
+    const shouldInstall = await confirmAlert({
+      title: "Install BlackHole?",
+      message: `${BLACKHOLE_GUIDE_ALERT}\n\nNo virtual output (e.g. BlackHole) was found. Install BlackHole 2ch with Homebrew now? (Requires network.)`,
+      primaryAction: { title: "Install via Homebrew" },
+      dismissAction: { title: "Cancel" },
+    });
+
+    if (!shouldInstall) {
+      const lists = await describeDeviceListsForError(switchAudioSourceBinary);
+      await showDetailedError(
+        "Virtual mic init failed",
+        `No virtual output detected.\n\n${BLACKHOLE_NOT_VISIBLE_GUIDE}\n\n${lists}\n\n${BLACKHOLE_SETUP_HINT}`,
+      );
+      return;
+    }
+
+    const installToast = await showToast({
+      style: Toast.Style.Animated,
+      title: "Installing BlackHole...",
+    });
+
+    try {
+      await installBlackHoleViaHomebrew();
+      installToast.style = Toast.Style.Success;
+      installToast.title = "Homebrew finished";
+      installToast.message =
+        "Complete any installer prompts, allow the driver in Privacy & Security, restart Mac if BlackHole still missing, then quit and reopen Raycast.";
+    } catch (error) {
+      await installToast.hide();
+      await showDetailedError(
+        "BlackHole install failed",
+        `${getErrorMessage(error)}\n\n${BLACKHOLE_SETUP_HINT}`,
+      );
+      return;
+    }
+
+    outputs = await listOutputDevices(switchAudioSourceBinary);
+    if (!hasVirtualAudioOutput(outputs)) {
+      const lists = await describeDeviceListsForError(switchAudioSourceBinary);
+      await showDetailedError(
+        "BlackHole not visible yet",
+        `SwitchAudioSource still does not list BlackHole as an output. macOS has not loaded the driver (or the installer did not finish).\n\n${BLACKHOLE_NOT_VISIBLE_GUIDE}\n\n${lists}\n\n${BLACKHOLE_SETUP_HINT}`,
+      );
+      return;
+    }
+  }
+
+  const toast = await showToast({
+    style: Toast.Style.Animated,
+    title: "Reinitializing virtual mic...",
+  });
+
+  let originalOutput = "";
+
+  try {
+    const { targetDeviceName, usedFallback } = await resolveTargetOutputDeviceName(switchAudioSourceBinary, deviceName);
+
+    originalOutput = (await runCommand(switchAudioSourceBinary, ["-c", "-t", "output"])).trim();
+    await runCommand(switchAudioSourceBinary, ["-s", targetDeviceName, "-t", "output"]);
+    await runCommand(switchAudioSourceBinary, ["-s", originalOutput, "-t", "output"]);
+
+    toast.style = Toast.Style.Success;
+    toast.title = "Virtual mic reinitialized";
+    toast.message = usedFallback
+      ? `Detected: ${targetDeviceName} (update preference)`
+      : targetDeviceName;
+  } catch (error) {
+    await toast.hide();
+    await showDetailedError("Virtual mic init failed", getErrorMessage(error));
+  }
+}
+
+async function resolveSwitchAudioSourceBinary() {
+  const candidates = [
+    "/opt/homebrew/bin/SwitchAudioSource",
+    "/usr/local/bin/SwitchAudioSource",
+    "/opt/homebrew/bin/switchaudiosource",
+    "/usr/local/bin/switchaudiosource",
+  ];
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  try {
+    const discovered = (await runCommand("which", ["SwitchAudioSource"])).trim();
+    if (discovered) {
+      return discovered;
+    }
+  } catch {
+    // Fall through and return undefined.
+  }
+
+  return undefined;
+}
+
+async function resolveTargetOutputDeviceName(switchAudioSourceBinary: string, preferredDeviceName: string) {
+  const outputs = await listOutputDevices(switchAudioSourceBinary);
+
+  const exact = outputs.find((name) => name === preferredDeviceName);
+  if (exact) {
+    return { targetDeviceName: exact, usedFallback: false };
+  }
+
+  const preferredLower = preferredDeviceName.toLowerCase();
+  const caseInsensitive = outputs.find((name) => name.toLowerCase() === preferredLower);
+  if (caseInsensitive) {
+    return { targetDeviceName: caseInsensitive, usedFallback: true };
+  }
+
+  const containsPreferred = outputs.find((name) => name.toLowerCase().includes(preferredLower));
+  if (containsPreferred) {
+    return { targetDeviceName: containsPreferred, usedFallback: true };
+  }
+
+  const hintedVirtual = outputs.find((name) => {
+    const lower = name.toLowerCase();
+    return VIRTUAL_DEVICE_HINTS.some((hint) => lower.includes(hint));
+  });
+  if (hintedVirtual) {
+    return { targetDeviceName: hintedVirtual, usedFallback: true };
+  }
+
+  const inputs = await listInputDevices(switchAudioSourceBinary);
+  const matchesInput = inputs.some((name) => name.toLowerCase() === preferredLower);
+
+  if (matchesInput) {
+    throw new Error(
+      `Output device not found: ${preferredDeviceName}. It exists as an input device, but this command requires an output device. ${BLACKHOLE_SETUP_HINT}`,
+    );
+  }
+
+  const availableOutputs = outputs.join(", ");
+  const hasNoVirtualDriver = !outputs.some((name) => {
+    const lower = name.toLowerCase();
+    return VIRTUAL_DEVICE_HINTS.some((hint) => lower.includes(hint));
+  });
+
+  if (outputs.length > 0 && hasNoVirtualDriver) {
+    throw new Error(
+      `No virtual audio output on this Mac. “${preferredDeviceName}” is not a system output device. Current outputs: ${availableOutputs}. ${BLACKHOLE_SETUP_HINT}`,
+    );
+  }
+
+  throw new Error(
+    outputs.length > 0
+      ? `Output device not found: ${preferredDeviceName}. Available outputs: ${availableOutputs}. ${BLACKHOLE_SETUP_HINT}`
+      : `Output device not found: ${preferredDeviceName}. No output devices were returned by SwitchAudioSource. ${BLACKHOLE_SETUP_HINT}`,
+  );
+}
+
+function hasVirtualAudioOutput(outputs: string[]) {
+  return outputs.some((name) => {
+    const lower = name.toLowerCase();
+    return VIRTUAL_DEVICE_HINTS.some((hint) => lower.includes(hint));
+  });
+}
+
+async function resolveBrewBinary() {
+  const candidates = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  try {
+    const discovered = (await runCommand("which", ["brew"])).trim();
+    if (discovered) {
+      return discovered;
+    }
+  } catch {
+    // Fall through.
+  }
+
+  return undefined;
+}
+
+async function installBlackHoleViaHomebrew() {
+  const brew = await resolveBrewBinary();
+  if (!brew) {
+    throw new Error("Homebrew not found. Install from https://brew.sh or use the pkg from https://existential.audio/blackhole/");
+  }
+
+  await execFileAsync(brew, ["install", "blackhole-2ch"], {
+    timeout: 600_000,
+    maxBuffer: 10 * 1024 * 1024,
+  });
+}
+
+async function listOutputDevices(switchAudioSourceBinary: string) {
+  const outputsRaw = await runCommand(switchAudioSourceBinary, ["-a", "-t", "output"]);
+  return outputsRaw
+    .split("\n")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+async function listInputDevices(switchAudioSourceBinary: string) {
+  const inputsRaw = await runCommand(switchAudioSourceBinary, ["-a", "-t", "input"]);
+  return inputsRaw
+    .split("\n")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+async function describeDeviceListsForError(switchAudioSourceBinary: string) {
+  try {
+    const outputs = await listOutputDevices(switchAudioSourceBinary);
+    const inputs = await listInputDevices(switchAudioSourceBinary);
+    const blackholeOutputs = outputs.filter((name) => name.toLowerCase().includes("blackhole"));
+    const blackholeInputs = inputs.filter((name) => name.toLowerCase().includes("blackhole"));
+
+    let note = "";
+    if (blackholeInputs.length > 0 && blackholeOutputs.length === 0) {
+      note =
+        "\nNote: Something named like BlackHole appears under INPUTS only, not OUTPUTS. The output side is not registered — use reboot, Privacy & Security, or reinstall with the official .pkg / brew cask.\n";
+    }
+
+    return `Current OUTPUTS: ${outputs.join(", ") || "(none)"}\nCurrent INPUTS: ${inputs.join(", ") || "(none)"}${note}`;
+  } catch {
+    return "Could not list devices (SwitchAudioSource error).";
+  }
+}
+
+async function runCommand(command: string, args: string[]) {
+  const { stdout } = await execFileAsync(command, args);
+  return stdout;
+}
+
+async function startRealMicRelay(virtualMicDeviceName?: string, preferredInputDeviceName?: string) {
+  const existingPidRaw = await LocalStorage.getItem<string>(RELAY_PID_KEY);
+  const existingPid = Number(existingPidRaw ?? "");
+  if (!Number.isNaN(existingPid) && existingPid > 0 && isProcessRunning(existingPid)) {
+    await showToast({
+      style: Toast.Style.Success,
+      title: "Relay already running",
+      message: "Use Stop Relay to end it.",
+    });
+    return;
+  }
+
+  const deviceName = (virtualMicDeviceName ?? "").trim();
+  if (!deviceName) {
+    await showDetailedError(
+      "Set virtual mic device name",
+      "Open List Clips extension preferences and set Virtual Mic Device Name (e.g. BlackHole 2ch).",
+    );
+    return;
+  }
+
+  const switchAudioSourceBinary = await resolveSwitchAudioSourceBinary();
+  if (!switchAudioSourceBinary) {
+    await showDetailedError(
+      "SwitchAudioSource not installed",
+      "Install switchaudio-osx, then quit and reopen Raycast so PATH updates.\n\nTerminal:\nbrew install switchaudio-osx",
+    );
+    return;
+  }
+
+  const ffplayBinary = await resolveBinary(["/opt/homebrew/bin/ffplay", "/usr/local/bin/ffplay"], "ffplay");
+  if (!ffplayBinary) {
+    await showDetailedError(
+      "ffplay not installed",
+      "Real mic relay requires ffplay. Install FFmpeg tools:\n\nbrew install ffmpeg",
+    );
+    return;
+  }
+
+  const toast = await showToast({
+    style: Toast.Style.Animated,
+    title: "Starting real mic relay...",
+  });
+
+  let switched = false;
+  let originalOutput = "";
+
+  try {
+    const { targetDeviceName } = await resolveTargetOutputDeviceName(switchAudioSourceBinary, deviceName);
+    const inputDeviceName = preferredInputDeviceName?.trim() || (await runCommand(switchAudioSourceBinary, ["-c", "-t", "input"])).trim();
+    if (!inputDeviceName) {
+      throw new Error("No input device is currently selected in macOS.");
+    }
+
+    originalOutput = (await runCommand(switchAudioSourceBinary, ["-c", "-t", "output"])).trim();
+    await runCommand(switchAudioSourceBinary, ["-s", targetDeviceName, "-t", "output"]);
+    switched = true;
+
+    const inputIndex = await resolveAvfoundationInputIndex(inputDeviceName);
+    const inputSpecifier = inputIndex !== undefined ? `:${inputIndex}` : ":default";
+    const child = spawn(
+      ffplayBinary,
+      ["-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay", "-f", "avfoundation", "-i", inputSpecifier, "-nodisp"],
+      { detached: true, stdio: "ignore" },
+    );
+    child.unref();
+
+    await LocalStorage.setItem(RELAY_PID_KEY, String(child.pid));
+    await LocalStorage.setItem(RELAY_ORIGINAL_OUTPUT_KEY, originalOutput);
+
+    toast.style = Toast.Style.Success;
+    toast.title = "Mic relay started";
+    toast.message = `${inputDeviceName} -> ${targetDeviceName}`;
+  } catch (error) {
+    if (switched && originalOutput) {
+      try {
+        await runCommand(switchAudioSourceBinary, ["-s", originalOutput, "-t", "output"]);
+      } catch {
+        // Ignore restore failures in fallback path.
+      }
+    }
+    await clearRelayState();
+    await toast.hide();
+    await showDetailedError("Mic relay failed", getErrorMessage(error));
+  }
+}
+
+async function stopRealMicRelay() {
+  const pidRaw = await LocalStorage.getItem<string>(RELAY_PID_KEY);
+  const pid = Number(pidRaw ?? "");
+  if (Number.isNaN(pid) || pid <= 0) {
+    await clearRelayState();
+    await showToast({
+      style: Toast.Style.Success,
+      title: "Relay is not running",
+    });
+    return;
+  }
+
+  if (isProcessRunning(pid)) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // Process may already be gone.
+    }
+  }
+
+  const switchAudioSourceBinary = await resolveSwitchAudioSourceBinary();
+  const originalOutput = (await LocalStorage.getItem<string>(RELAY_ORIGINAL_OUTPUT_KEY)) ?? "";
+  if (switchAudioSourceBinary && originalOutput) {
+    try {
+      await runCommand(switchAudioSourceBinary, ["-s", originalOutput, "-t", "output"]);
+    } catch {
+      // Ignore restore issues.
+    }
+  }
+
+  await clearRelayState();
+  await showToast({
+    style: Toast.Style.Success,
+    title: "Mic relay stopped",
+  });
+}
+
+async function clearRelayState() {
+  await LocalStorage.removeItem(RELAY_PID_KEY);
+  await LocalStorage.removeItem(RELAY_ORIGINAL_OUTPUT_KEY);
+}
+
+function isProcessRunning(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveAvfoundationInputIndex(inputDeviceName: string) {
+  const ffmpegBinary = await resolveBinary(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"], "ffmpeg");
+  if (!ffmpegBinary) {
+    return undefined;
+  }
+
+  const allOutput = await runCommandWithStderr(ffmpegBinary, ["-f", "avfoundation", "-list_devices", "true", "-i", ""]);
+  const entries = parseAvfoundationAudioDeviceEntries(allOutput);
+  const target = inputDeviceName.trim().toLowerCase();
+
+  const exact = entries.find((entry) => entry.name.toLowerCase() === target);
+  if (exact) {
+    return exact.index;
+  }
+
+  const contains = entries.find((entry) => entry.name.toLowerCase().includes(target));
+  if (contains) {
+    return contains.index;
+  }
+
+  return undefined;
+}
+
+async function runCommandWithStderr(command: string, args: string[]) {
+  try {
+    const { stdout, stderr } = await execFileAsync(command, args);
+    return `${stdout}\n${stderr}`;
+  } catch (error) {
+    const err = error as { stdout?: string; stderr?: string };
+    return `${err.stdout ?? ""}\n${err.stderr ?? ""}`;
+  }
+}
+
+function parseAvfoundationAudioDeviceEntries(output: string) {
+  const lines = output.split("\n");
+  const entries: Array<{ index: string; name: string }> = [];
+  let inAudioSection = false;
+
+  for (const line of lines) {
+    if (line.includes("AVFoundation audio devices")) {
+      inAudioSection = true;
+      continue;
+    }
+
+    if (line.includes("AVFoundation video devices")) {
+      continue;
+    }
+
+    if (!inAudioSection) {
+      continue;
+    }
+
+    const match = line.match(/\[(\d+)\]\s+(.+)$/);
+    if (!match) {
+      continue;
+    }
+
+    entries.push({
+      index: match[1],
+      name: match[2].trim(),
+    });
+  }
+
+  return entries;
+}
+
+async function playAudioFile(filePath: string) {
+  try {
+    await runCommand("afplay", [filePath]);
+    return;
+  } catch {
+    // Some mp3 variants fail in afplay on certain macOS setups.
+  }
+
+  const mpg123Binary = await resolveBinary(["/opt/homebrew/bin/mpg123", "/usr/local/bin/mpg123"], "mpg123");
+  if (mpg123Binary) {
+    await runCommand(mpg123Binary, ["-q", filePath]);
+    return;
+  }
+
+  const ffplayBinary = await resolveBinary(["/opt/homebrew/bin/ffplay", "/usr/local/bin/ffplay"], "ffplay");
+  if (ffplayBinary) {
+    await runCommand(ffplayBinary, ["-nodisp", "-autoexit", "-loglevel", "error", filePath]);
+    return;
+  }
+
+  throw new Error(
+    "Could not play this audio file. afplay failed, and no fallback player was found. Install one: brew install mpg123 or brew install ffmpeg",
+  );
+}
+
+async function resolveBinary(candidates: string[], whichName: string) {
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  try {
+    const discovered = (await runCommand("which", [whichName])).trim();
+    if (discovered) {
+      return discovered;
+    }
+  } catch {
+    // Fall through.
+  }
+
+  return undefined;
+}
+
+function getErrorMessage(error: unknown) {
+  if (error instanceof Error) {
+    return error.message;
+  }
+
+  return "Unknown error";
 }
 
 function parseFolders(value: string) {

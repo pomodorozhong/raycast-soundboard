@@ -26,7 +26,33 @@
       "name": "list-clips",
       "title": "List Clips",
       "description": "Show all .mp3 and .wav files from configured folders.",
-      "mode": "view"
+      "mode": "view",
+      "preferences": [
+        {
+          "name": "virtualMicDeviceName",
+          "type": "textfield",
+          "required": true,
+          "title": "Virtual Mic Device Name",
+          "description": "Exact macOS output device name (use BlackHole 2ch after install). Must appear in System Settings - Sound - Output. Reinitialize can install BlackHole via Homebrew if missing.",
+          "placeholder": "BlackHole 2ch"
+        }
+      ]
+    },
+    {
+      "name": "speak-text",
+      "title": "Speak Text",
+      "description": "Speak custom text through the virtual mic device.",
+      "mode": "view",
+      "preferences": [
+        {
+          "name": "virtualMicDeviceName",
+          "type": "textfield",
+          "required": true,
+          "title": "Virtual Mic Device Name",
+          "description": "Exact macOS output device name (e.g. BlackHole 2ch).",
+          "placeholder": "BlackHole 2ch"
+        }
+      ]
     }
   ],
   "dependencies": {
