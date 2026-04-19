@@ -1,6 +1,8 @@
 import { Action, ActionPanel, Form, getPreferenceValues, showToast, Toast } from "@raycast/api";
 import { execFile } from "child_process";
-import { existsSync } from "fs";
+import { existsSync, mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { useState } from "react";
 import { promisify } from "util";
 
@@ -74,9 +76,9 @@ async function speakThroughVirtualMic(text: string, voice: string, virtualMicDev
     throw new Error("Set Virtual Mic Device Name in Speak Text preferences first.");
   }
 
-  const switchAudioSourceBinary = await resolveSwitchAudioSourceBinary();
-  if (!switchAudioSourceBinary) {
-    throw new Error("Install switchaudio-osx first: brew install switchaudio-osx");
+  const ffmpegBinary = await resolveBinary(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"], "ffmpeg");
+  if (!ffmpegBinary) {
+    throw new Error("Install ffmpeg first: brew install ffmpeg");
   }
 
   const toast = await showToast({
@@ -84,21 +86,18 @@ async function speakThroughVirtualMic(text: string, voice: string, virtualMicDev
     title: "Speaking through virtual mic...",
   });
 
-  let originalOutput = "";
-  let switched = false;
+  const sayPrefix = await buildSayArgs(text, voice);
+  const tempDir = mkdtempSync(join(tmpdir(), "raycast-speak-text-"));
+  const tempFilePath = join(tempDir, "speech.aiff");
 
   try {
-    const { targetDeviceName } = await resolveTargetOutputDeviceName(switchAudioSourceBinary, deviceName);
-    originalOutput = (await runCommand(switchAudioSourceBinary, ["-c", "-t", "output"])).trim();
-    await runCommand(switchAudioSourceBinary, ["-s", targetDeviceName, "-t", "output"]);
-    switched = true;
-
-    const sayPrefix = await buildSayArgs(text, voice);
-    await runCommand("say", [...sayPrefix, text]);
+    const { targetDeviceIndex, targetDeviceName } = await resolveTargetAudioToolboxDevice(ffmpegBinary, deviceName);
+    await runCommand("say", [...sayPrefix, "-o", tempFilePath, text]);
+    await playAudioFileToAudioToolboxDevice(tempFilePath, ffmpegBinary, targetDeviceIndex);
 
     toast.style = Toast.Style.Success;
     toast.title = "Spoken through virtual mic";
-    toast.message = targetDeviceName;
+    toast.message = `Sent to ${targetDeviceName} (system output unchanged)`;
   } catch (error) {
     await toast.hide();
     await showToast({
@@ -108,24 +107,107 @@ async function speakThroughVirtualMic(text: string, voice: string, virtualMicDev
     });
     throw error;
   } finally {
-    if (switched && originalOutput) {
-      try {
-        await runCommand(switchAudioSourceBinary, ["-s", originalOutput, "-t", "output"]);
-      } catch {
-        // Ignore restore failures to keep result visible.
-      }
-    }
+    rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
-async function resolveSwitchAudioSourceBinary() {
-  const candidates = [
-    "/opt/homebrew/bin/SwitchAudioSource",
-    "/usr/local/bin/SwitchAudioSource",
-    "/opt/homebrew/bin/switchaudiosource",
-    "/usr/local/bin/switchaudiosource",
-  ];
+type AudioToolboxDevice = {
+  index: string;
+  name: string;
+};
 
+async function resolveTargetAudioToolboxDevice(ffmpegBinary: string, preferredDeviceName: string) {
+  const outputs = await listAudioToolboxOutputDevices(ffmpegBinary);
+  const exact = outputs.find((device) => device.name === preferredDeviceName);
+  if (exact) {
+    return { targetDeviceIndex: exact.index, targetDeviceName: exact.name };
+  }
+
+  const preferredLower = preferredDeviceName.toLowerCase();
+  const caseInsensitive = outputs.find((device) => device.name.toLowerCase() === preferredLower);
+  if (caseInsensitive) {
+    return { targetDeviceIndex: caseInsensitive.index, targetDeviceName: caseInsensitive.name };
+  }
+
+  const containsPreferred = outputs.find((device) => device.name.toLowerCase().includes(preferredLower));
+  if (containsPreferred) {
+    return { targetDeviceIndex: containsPreferred.index, targetDeviceName: containsPreferred.name };
+  }
+
+  const hintedVirtual = outputs.find((device) => {
+    const lower = device.name.toLowerCase();
+    return VIRTUAL_DEVICE_HINTS.some((hint) => lower.includes(hint));
+  });
+  if (hintedVirtual) {
+    return { targetDeviceIndex: hintedVirtual.index, targetDeviceName: hintedVirtual.name };
+  }
+
+  const availableOutputs = outputs.map((device) => device.name).join(", ");
+  throw new Error(
+    outputs.length > 0
+      ? `Output device not found: ${preferredDeviceName}. Available outputs: ${availableOutputs}. ${BLACKHOLE_SETUP_HINT}`
+      : `Output device not found: ${preferredDeviceName}. No audio outputs were returned by ffmpeg audiotoolbox. ${BLACKHOLE_SETUP_HINT}`,
+  );
+}
+
+async function listAudioToolboxOutputDevices(ffmpegBinary: string): Promise<AudioToolboxDevice[]> {
+  const output = await runCommandWithStderr(ffmpegBinary, [
+    "-hide_banner",
+    "-f",
+    "lavfi",
+    "-i",
+    "anullsrc",
+    "-t",
+    "0.05",
+    "-f",
+    "audiotoolbox",
+    "-list_devices",
+    "true",
+    "-audio_device_index",
+    "-1",
+    "-",
+  ]);
+
+  const devices: AudioToolboxDevice[] = [];
+  for (const line of output.split("\n")) {
+    const match = line.match(/\[(\d+)\]\s+(.+?)(?:,\s+.+)?$/);
+    if (!match) {
+      continue;
+    }
+    devices.push({ index: match[1], name: match[2].trim() });
+  }
+
+  return devices;
+}
+
+async function runCommand(command: string, args: string[]) {
+  const { stdout } = await execFileAsync(command, args);
+  return stdout;
+}
+
+async function runCommandWithStderr(command: string, args: string[]) {
+  const { stdout, stderr } = await execFileAsync(command, args);
+  return `${stdout}${stderr}`;
+}
+
+async function playAudioFileToAudioToolboxDevice(filePath: string, ffmpegBinary: string, deviceIndex: string) {
+  await runCommandWithStderr(ffmpegBinary, [
+    "-hide_banner",
+    "-nostdin",
+    "-loglevel",
+    "error",
+    "-i",
+    filePath,
+    "-vn",
+    "-f",
+    "audiotoolbox",
+    "-audio_device_index",
+    deviceIndex,
+    "-",
+  ]);
+}
+
+async function resolveBinary(candidates: string[], whichName: string) {
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
       return candidate;
@@ -133,62 +215,15 @@ async function resolveSwitchAudioSourceBinary() {
   }
 
   try {
-    const discovered = (await runCommand("which", ["SwitchAudioSource"])).trim();
+    const discovered = (await runCommand("which", [whichName])).trim();
     if (discovered) {
       return discovered;
     }
   } catch {
-    // Fall through and return undefined.
+    // Fall through.
   }
 
   return undefined;
-}
-
-async function resolveTargetOutputDeviceName(switchAudioSourceBinary: string, preferredDeviceName: string) {
-  const outputs = await listOutputDevices(switchAudioSourceBinary);
-  const exact = outputs.find((name) => name === preferredDeviceName);
-  if (exact) {
-    return { targetDeviceName: exact };
-  }
-
-  const preferredLower = preferredDeviceName.toLowerCase();
-  const caseInsensitive = outputs.find((name) => name.toLowerCase() === preferredLower);
-  if (caseInsensitive) {
-    return { targetDeviceName: caseInsensitive };
-  }
-
-  const containsPreferred = outputs.find((name) => name.toLowerCase().includes(preferredLower));
-  if (containsPreferred) {
-    return { targetDeviceName: containsPreferred };
-  }
-
-  const hintedVirtual = outputs.find((name) => {
-    const lower = name.toLowerCase();
-    return VIRTUAL_DEVICE_HINTS.some((hint) => lower.includes(hint));
-  });
-  if (hintedVirtual) {
-    return { targetDeviceName: hintedVirtual };
-  }
-
-  const availableOutputs = outputs.join(", ");
-  throw new Error(
-    outputs.length > 0
-      ? `Output device not found: ${preferredDeviceName}. Available outputs: ${availableOutputs}. ${BLACKHOLE_SETUP_HINT}`
-      : `Output device not found: ${preferredDeviceName}. No output devices were returned by SwitchAudioSource. ${BLACKHOLE_SETUP_HINT}`,
-  );
-}
-
-async function listOutputDevices(switchAudioSourceBinary: string) {
-  const outputsRaw = await runCommand(switchAudioSourceBinary, ["-a", "-t", "output"]);
-  return outputsRaw
-    .split("\n")
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
-async function runCommand(command: string, args: string[]) {
-  const { stdout } = await execFileAsync(command, args);
-  return stdout;
 }
 
 /** Han-only (or Han + Latin) text: use Chinese TTS. Skip when Japanese kana or Hangul is present. */
