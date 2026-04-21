@@ -316,10 +316,13 @@ async function playThroughVirtualMic(filePath: string, virtualMicDeviceName?: st
 
   try {
     const { targetDeviceIndex, targetDeviceName } = await resolveTargetAudioToolboxDevice(ffmpegBinary, deviceName);
-    await playAudioFileToAudioToolboxDevice(filePath, ffmpegBinary, targetDeviceIndex);
+    await Promise.all([
+      playAudioFileToAudioToolboxDevice(filePath, ffmpegBinary, targetDeviceIndex),
+      playAudioFileToSystemOutput(filePath),
+    ]);
     toast.style = Toast.Style.Success;
     toast.title = "Playback finished";
-    toast.message = `Sent to ${targetDeviceName} (system output unchanged)`;
+    toast.message = `Sent to ${targetDeviceName} and played locally`;
   } catch (error) {
     await toast.hide();
     await showDetailedError("Virtual mic playback failed", getErrorMessage(error));
@@ -880,6 +883,15 @@ async function playAudioFileToAudioToolboxDevice(filePath: string, ffmpegBinary:
     deviceIndex,
     "-",
   ]);
+}
+
+async function playAudioFileToSystemOutput(filePath: string) {
+  const afplayBinary = await resolveBinary(["/usr/bin/afplay"], "afplay");
+  if (!afplayBinary) {
+    throw new Error("Local monitoring failed: afplay not available on this Mac.");
+  }
+
+  await runCommandWithStderr(afplayBinary, [filePath]);
 }
 
 async function resolveBinary(candidates: string[], whichName: string) {

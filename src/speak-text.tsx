@@ -13,12 +13,22 @@ type Preferences = {
 type FormValues = {
   text?: string;
   voice?: string;
+  speed?: string;
 };
 
 const VIRTUAL_DEVICE_HINTS = ["blackhole", "loopback", "soundflower", "vb-cable", "background music"];
 const BLACKHOLE_SETUP_HINT =
   "BlackHole: brew install blackhole-2ch, or https://existential.audio/blackhole/, run the pkg, allow the system audio driver if prompted, System Settings - Sound - Output must list BlackHole 2ch, set this extension preference to exactly BlackHole 2ch, meeting app mic to BlackHole 2ch, quit and reopen Raycast.";
 const execFileAsync = promisify(execFile);
+const DEFAULT_SPEECH_RATE = "220";
+
+const SPEECH_RATE_OPTIONS: Array<{ title: string; value: string }> = [
+  { title: "0.8x (Slow)", value: "140" },
+  { title: "1.0x (Normal)", value: "175" },
+  { title: "1.25x (Fast)", value: "220" },
+  { title: "1.5x (Faster)", value: "260" },
+  { title: "1.75x (Very Fast)", value: "300" },
+];
 
 /** When unset, `say` uses an English default that cannot speak Chinese; pick a zh voice instead. */
 let cachedChineseVoiceName: string | null | undefined;
@@ -30,6 +40,7 @@ export default function Command() {
   async function handleSubmit(values: FormValues) {
     const text = (values.text ?? "").trim();
     const voice = (values.voice ?? "").trim();
+    const speed = (values.speed ?? DEFAULT_SPEECH_RATE).trim();
 
     if (!text) {
       await showToast({
@@ -41,7 +52,7 @@ export default function Command() {
 
     setIsSubmitting(true);
     try {
-      await speakThroughVirtualMic(text, voice, preferences.virtualMicDeviceName);
+      await speakThroughVirtualMic(text, voice, speed, preferences.virtualMicDeviceName);
     } finally {
       setIsSubmitting(false);
     }
@@ -66,11 +77,16 @@ export default function Command() {
         title="Voice (Optional)"
         placeholder="e.g. Samantha — leave empty for auto Chinese (Tingting/Meijia)"
       />
+      <Form.Dropdown id="speed" title="Speed" defaultValue={DEFAULT_SPEECH_RATE}>
+        {SPEECH_RATE_OPTIONS.map((option) => (
+          <Form.Dropdown.Item key={option.value} value={option.value} title={option.title} />
+        ))}
+      </Form.Dropdown>
     </Form>
   );
 }
 
-async function speakThroughVirtualMic(text: string, voice: string, virtualMicDeviceName?: string) {
+async function speakThroughVirtualMic(text: string, voice: string, speed: string, virtualMicDeviceName?: string) {
   const deviceName = (virtualMicDeviceName ?? "").trim();
   if (!deviceName) {
     throw new Error("Set Virtual Mic Device Name in Speak Text preferences first.");
@@ -86,18 +102,21 @@ async function speakThroughVirtualMic(text: string, voice: string, virtualMicDev
     title: "Speaking through virtual mic...",
   });
 
-  const sayPrefix = await buildSayArgs(text, voice);
+  const sayPrefix = await buildSayArgs(text, voice, speed);
   const tempDir = mkdtempSync(join(tmpdir(), "raycast-speak-text-"));
   const tempFilePath = join(tempDir, "speech.aiff");
 
   try {
     const { targetDeviceIndex, targetDeviceName } = await resolveTargetAudioToolboxDevice(ffmpegBinary, deviceName);
     await runCommand("say", [...sayPrefix, "-o", tempFilePath, text]);
-    await playAudioFileToAudioToolboxDevice(tempFilePath, ffmpegBinary, targetDeviceIndex);
+    await Promise.all([
+      playAudioFileToAudioToolboxDevice(tempFilePath, ffmpegBinary, targetDeviceIndex),
+      playAudioFileToSystemOutput(tempFilePath),
+    ]);
 
     toast.style = Toast.Style.Success;
     toast.title = "Spoken through virtual mic";
-    toast.message = `Sent to ${targetDeviceName} (system output unchanged)`;
+    toast.message = `Sent to ${targetDeviceName} and played locally`;
   } catch (error) {
     await toast.hide();
     await showToast({
@@ -207,6 +226,15 @@ async function playAudioFileToAudioToolboxDevice(filePath: string, ffmpegBinary:
   ]);
 }
 
+async function playAudioFileToSystemOutput(filePath: string) {
+  const afplayBinary = await resolveBinary(["/usr/bin/afplay"], "afplay");
+  if (!afplayBinary) {
+    throw new Error("Local monitoring failed: afplay not available on this Mac.");
+  }
+
+  await runCommandWithStderr(afplayBinary, [filePath]);
+}
+
 async function resolveBinary(candidates: string[], whichName: string) {
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
@@ -237,13 +265,16 @@ function shouldAutoPickChineseVoice(text: string): boolean {
   return true;
 }
 
-async function buildSayArgs(text: string, explicitVoice: string): Promise<string[]> {
+async function buildSayArgs(text: string, explicitVoice: string, speed: string): Promise<string[]> {
+  const safeSpeed = /^\d+$/.test(speed) ? speed : DEFAULT_SPEECH_RATE;
+  const args: string[] = ["-r", safeSpeed];
   const trimmed = explicitVoice.trim();
   if (trimmed) {
-    return ["-v", trimmed];
+    args.push("-v", trimmed);
+    return args;
   }
   if (!shouldAutoPickChineseVoice(text)) {
-    return [];
+    return args;
   }
   const zhVoice = await getPreferredChineseVoice();
   if (!zhVoice) {
@@ -251,7 +282,8 @@ async function buildSayArgs(text: string, explicitVoice: string): Promise<string
       "Chinese text needs a Chinese system voice. Enable one in System Settings → Accessibility → Spoken Content → System voice, or enter a voice name (e.g. Tingting).",
     );
   }
-  return ["-v", zhVoice];
+  args.push("-v", zhVoice);
+  return args;
 }
 
 async function getPreferredChineseVoice(): Promise<string | null> {
