@@ -6,6 +6,7 @@ const CLIP_FOLDERS_KEY = "clip-folders";
 
 type Values = {
   folder: string;
+  existingFolder?: string;
 };
 
 export default function Command() {
@@ -62,15 +63,48 @@ export default function Command() {
     }
 
     const updatedFolders = [...storedFolders, folder];
-    const normalized = updatedFolders.join("\n");
-    await LocalStorage.setItem(CLIP_FOLDERS_KEY, normalized);
-    setStoredFolders(updatedFolders);
+    await saveFolders(updatedFolders);
     setFormKey((current) => current + 1);
     await showToast({
       style: Toast.Style.Success,
       title: "Folder added",
       message: `${updatedFolders.length} folder(s) configured`,
     });
+  }
+
+  async function handleRemove(values: Values) {
+    const folderToRemove = (values.existingFolder ?? "").trim();
+
+    if (!folderToRemove) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Choose a stored path",
+      });
+      return;
+    }
+
+    if (!storedFolders.includes(folderToRemove)) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Path not found",
+      });
+      return;
+    }
+
+    const updatedFolders = storedFolders.filter((folder) => folder !== folderToRemove);
+    await saveFolders(updatedFolders);
+    setFormKey((current) => current + 1);
+    await showToast({
+      style: Toast.Style.Success,
+      title: "Folder removed",
+      message: `${updatedFolders.length} folder(s) configured`,
+    });
+  }
+
+  async function saveFolders(folders: string[]) {
+    const normalized = folders.join("\n");
+    await LocalStorage.setItem(CLIP_FOLDERS_KEY, normalized);
+    setStoredFolders(folders);
   }
 
   return (
@@ -80,6 +114,11 @@ export default function Command() {
       actions={
         <ActionPanel>
           <Action.SubmitForm title="Add Folder Path" onSubmit={handleSubmit} />
+          <Action.SubmitForm
+            title="Remove Selected Path"
+            shortcut={{ modifiers: ["cmd"], key: "backspace" }}
+            onSubmit={handleRemove}
+          />
         </ActionPanel>
       }
     >
@@ -90,6 +129,15 @@ export default function Command() {
         placeholder="/Users/you/Music/Soundboard"
       />
       <Form.Separator />
+      {storedFolders.length > 0 ? (
+        <Form.Dropdown id="existingFolder" title="Stored Paths" defaultValue={storedFolders[0]}>
+          {storedFolders.map((folder) => (
+            <Form.Dropdown.Item key={folder} value={folder} title={folder} />
+          ))}
+        </Form.Dropdown>
+      ) : (
+        <Form.Description text="No saved paths available to remove." />
+      )}
       <Form.Description
         title="Currently Stored Paths"
         text={storedFolders.length > 0 ? storedFolders.join("\n") : "No folders saved yet."}

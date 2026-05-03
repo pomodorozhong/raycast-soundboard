@@ -31,6 +31,10 @@ Raycast Soundboard lets you trigger short local audio clips instantly from Rayca
 
 ## Development
 
+```bash
+npx ray dev
+```
+
 Use Raycast's extension development workflow to run and test commands locally.
 
 Official quick start:

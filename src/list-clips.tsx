@@ -4,6 +4,7 @@ import {
   Clipboard,
   confirmAlert,
   getPreferenceValues,
+  Grid,
   Icon,
   List,
   LocalStorage,
@@ -11,12 +12,13 @@ import {
   showToast,
 } from "@raycast/api";
 import { execFile, spawn } from "child_process";
-import { existsSync, readdirSync, statSync } from "fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "fs";
 import { basename, extname, join } from "path";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { promisify } from "util";
 
 const CLIP_FOLDERS_KEY = "clip-folders";
+const CLIP_PLAY_COUNTS_KEY = "clip-play-counts";
 const RELAY_PID_KEY = "mic-relay-pid";
 const RELAY_ORIGINAL_OUTPUT_KEY = "mic-relay-original-output";
 const AUDIO_EXTENSIONS = new Set([".mp3", ".wav"]);
@@ -66,16 +68,36 @@ type ClipFile = {
   name: string;
   path: string;
   folder: string;
+  configuredFolder: string;
+  title?: string;
+  description?: string;
+};
+
+type SoundboardMetadata = {
+  clipFileName: string;
+  title: string;
+  description?: string;
+};
+
+type SoundboardMetadataReadResult = {
+  metadataByFileName: Map<string, SoundboardMetadata>;
+  warning?: string;
 };
 
 type Preferences = {
   virtualMicDeviceName?: string;
 };
 
+type SortOption = "title-asc" | "title-desc" | "file-asc" | "file-desc" | "folder-asc" | "frequency-desc";
+type LayoutOption = "list" | "grid";
+
 const execFileAsync = promisify(execFile);
 
 export default function Command() {
   const [clips, setClips] = useState<ClipFile[]>([]);
+  const [sortOption, setSortOption] = useState<SortOption>("title-asc");
+  const [layoutOption, setLayoutOption] = useState<LayoutOption>("list");
+  const [clipPlayCounts, setClipPlayCounts] = useState<Record<string, number>>({});
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined);
   const [inputDevices, setInputDevices] = useState<string[]>([]);
@@ -83,6 +105,7 @@ export default function Command() {
   const preferences = getPreferenceValues<Preferences>();
 
   useEffect(() => {
+    void loadClipPlayCounts();
     void loadClips();
     void refreshRelayState();
   }, []);
@@ -94,22 +117,94 @@ export default function Command() {
     try {
       const stored = await LocalStorage.getItem<string>(CLIP_FOLDERS_KEY);
       const folders = parseFolders(stored ?? "");
+      const metadataWarnings: string[] = [];
 
       if (folders.length === 0) {
         setClips([]);
         return;
       }
 
-      const allClips = folders.flatMap((folder) => readAudioFiles(folder));
+      const allClips = folders.flatMap((folder) => {
+        const { metadataByFileName, warning } = readSoundboardMetadataByFileName(folder);
+        if (warning) {
+          metadataWarnings.push(warning);
+        }
+        return readAudioFiles(folder, folder, metadataByFileName);
+      });
       const uniqueByPath = new Map(allClips.map((clip) => [clip.path, clip]));
-      const sorted = Array.from(uniqueByPath.values()).sort((a, b) => a.name.localeCompare(b.name));
-      setClips(sorted);
+      setClips(Array.from(uniqueByPath.values()));
+
+      if (metadataWarnings.length > 0) {
+        await showToast({
+          style: Toast.Style.Failure,
+          title: "Some .soundboard.json files are malformed",
+          message: metadataWarnings.join(" | "),
+        });
+      }
     } catch {
       setErrorMessage("Could not load clip folders.");
     } finally {
       setIsLoading(false);
     }
   }
+
+  async function loadClipPlayCounts() {
+    const stored = await LocalStorage.getItem<string>(CLIP_PLAY_COUNTS_KEY);
+    if (!stored) {
+      setClipPlayCounts({});
+      return;
+    }
+
+    try {
+      const parsed: unknown = JSON.parse(stored);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setClipPlayCounts({});
+        return;
+      }
+
+      const normalized = Object.fromEntries(
+        Object.entries(parsed).map(([path, count]) => [path, typeof count === "number" ? Math.max(0, count) : 0]),
+      );
+      setClipPlayCounts(normalized);
+    } catch {
+      setClipPlayCounts({});
+    }
+  }
+
+  async function incrementClipPlayCount(clipPath: string) {
+    setClipPlayCounts((current) => {
+      const nextCount = (current[clipPath] ?? 0) + 1;
+      const updated = { ...current, [clipPath]: nextCount };
+      void LocalStorage.setItem(CLIP_PLAY_COUNTS_KEY, JSON.stringify(updated));
+      return updated;
+    });
+  }
+
+  async function handlePlayClip(clipPath: string) {
+    await playThroughVirtualMic(clipPath, preferences.virtualMicDeviceName);
+    await incrementClipPlayCount(clipPath);
+  }
+
+  const sortedClips = useMemo(() => {
+    return [...clips].sort((a, b) => compareClips(a, b, sortOption, clipPlayCounts));
+  }, [clips, sortOption, clipPlayCounts]);
+
+  const layoutActions = (
+    <>
+      <Action
+        title="View as List"
+        icon={Icon.List}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "l" }}
+        onAction={() => setLayoutOption("list")}
+      />
+      <Action
+        title="View as Grid"
+        icon={Icon.AppWindowGrid2x2}
+        shortcut={{ modifiers: ["cmd", "shift"], key: "g" }}
+        onAction={() => setLayoutOption("grid")}
+      />
+    </>
+  );
 
   async function refreshRelayState() {
     const pidRaw = await LocalStorage.getItem<string>(RELAY_PID_KEY);
@@ -135,11 +230,157 @@ export default function Command() {
     }
   }
 
+  if (layoutOption === "grid") {
+    return (
+      <Grid
+        isLoading={isLoading}
+        searchBarPlaceholder="Search clips..."
+        searchBarAccessory={
+          <Grid.Dropdown tooltip="Sort Clips" storeValue onChange={(value) => setSortOption(value as SortOption)}>
+            <Grid.Dropdown.Item title="Title (A-Z)" value="title-asc" />
+            <Grid.Dropdown.Item title="Title (Z-A)" value="title-desc" />
+            <Grid.Dropdown.Item title="File Name (A-Z)" value="file-asc" />
+            <Grid.Dropdown.Item title="File Name (Z-A)" value="file-desc" />
+            <Grid.Dropdown.Item title="Folder (A-Z)" value="folder-asc" />
+            <Grid.Dropdown.Item title="Frequency (Most Played)" value="frequency-desc" />
+          </Grid.Dropdown>
+        }
+        actions={
+          <ActionPanel>
+            <Action
+              title={relayRunning ? "Mic Relay Running" : "Start Mic Relay"}
+              icon={Icon.Microphone}
+              shortcut={{ modifiers: ["cmd"], key: "r" }}
+              onAction={async () => {
+                await startRealMicRelay(preferences.virtualMicDeviceName);
+                await refreshRelayState();
+              }}
+            />
+            <ActionPanel.Submenu title="Relay Real Mic to Virtual Mic" icon={Icon.Microphone}>
+              <Action
+                title={relayRunning ? "Relay Running (Current Input)" : "Start Relay (Current Input)"}
+                icon={Icon.Play}
+                onAction={async () => {
+                  await startRealMicRelay(preferences.virtualMicDeviceName);
+                  await refreshRelayState();
+                }}
+              />
+              {inputDevices.map((inputDeviceName) => (
+                <Action
+                  key={inputDeviceName}
+                  title={`Start Relay (${inputDeviceName})`}
+                  icon={Icon.Microphone}
+                  onAction={async () => {
+                    await startRealMicRelay(preferences.virtualMicDeviceName, inputDeviceName);
+                    await refreshRelayState();
+                  }}
+                />
+              ))}
+              <Action
+                title="Stop Relay"
+                icon={Icon.Stop}
+                onAction={async () => {
+                  await stopRealMicRelay();
+                  await refreshRelayState();
+                }}
+              />
+            </ActionPanel.Submenu>
+            <Action
+              title="Reinitialize Virtual Mic"
+              icon={Icon.RotateClockwise}
+              onAction={() => reinitializeVirtualMic(preferences.virtualMicDeviceName)}
+            />
+            {layoutActions}
+            <Action title="Refresh Clips" icon={Icon.ArrowClockwise} onAction={loadClips} />
+          </ActionPanel>
+        }
+      >
+        {errorMessage ? <Grid.EmptyView title="Error" description={errorMessage} /> : null}
+        {!errorMessage && clips.length === 0 ? (
+          <Grid.EmptyView title="No Clips Found" description="Add folders in Manage Clip Folders first." />
+        ) : null}
+        {sortedClips.map((clip) => (
+          <Grid.Item
+            key={clip.path}
+            content={{ source: Icon.Music }}
+            title={clip.title ?? clip.name}
+            subtitle={clip.description ?? clip.folder}
+            actions={
+              <ActionPanel>
+                <Action
+                  title="Play Through Virtual Mic"
+                  icon={Icon.Microphone}
+                  onAction={() => handlePlayClip(clip.path)}
+                />
+                <Action
+                  title={relayRunning ? "Mic Relay Running" : "Start Mic Relay"}
+                  icon={Icon.Microphone}
+                  shortcut={{ modifiers: ["cmd"], key: "r" }}
+                  onAction={async () => {
+                    await startRealMicRelay(preferences.virtualMicDeviceName);
+                    await refreshRelayState();
+                  }}
+                />
+                <ActionPanel.Submenu title="Relay Real Mic to Virtual Mic" icon={Icon.Microphone}>
+                  <Action
+                    title={relayRunning ? "Relay Running (Current Input)" : "Start Relay (Current Input)"}
+                    icon={Icon.Play}
+                    onAction={async () => {
+                      await startRealMicRelay(preferences.virtualMicDeviceName);
+                      await refreshRelayState();
+                    }}
+                  />
+                  {inputDevices.map((inputDeviceName) => (
+                    <Action
+                      key={inputDeviceName}
+                      title={`Start Relay (${inputDeviceName})`}
+                      icon={Icon.Microphone}
+                      onAction={async () => {
+                        await startRealMicRelay(preferences.virtualMicDeviceName, inputDeviceName);
+                        await refreshRelayState();
+                      }}
+                    />
+                  ))}
+                  <Action
+                    title="Stop Relay"
+                    icon={Icon.Stop}
+                    onAction={async () => {
+                      await stopRealMicRelay();
+                      await refreshRelayState();
+                    }}
+                  />
+                </ActionPanel.Submenu>
+                <Action
+                  title="Reinitialize Virtual Mic"
+                  icon={Icon.RotateClockwise}
+                  onAction={() => reinitializeVirtualMic(preferences.virtualMicDeviceName)}
+                />
+                {layoutActions}
+                <Action.CopyToClipboard title="Copy File Path" content={clip.path} />
+                <Action.OpenWith path={clip.path} />
+                <Action title="Refresh Clips" icon={Icon.ArrowClockwise} onAction={loadClips} />
+              </ActionPanel>
+            }
+          />
+        ))}
+      </Grid>
+    );
+  }
+
   return (
     <List
       isLoading={isLoading}
       searchBarPlaceholder="Search clips..."
-      isShowingDetail
+      searchBarAccessory={
+        <List.Dropdown tooltip="Sort Clips" storeValue onChange={(value) => setSortOption(value as SortOption)}>
+          <List.Dropdown.Item title="Title (A-Z)" value="title-asc" />
+          <List.Dropdown.Item title="Title (Z-A)" value="title-desc" />
+          <List.Dropdown.Item title="File Name (A-Z)" value="file-asc" />
+          <List.Dropdown.Item title="File Name (Z-A)" value="file-desc" />
+          <List.Dropdown.Item title="Folder (A-Z)" value="folder-asc" />
+          <List.Dropdown.Item title="Frequency (Most Played)" value="frequency-desc" />
+        </List.Dropdown>
+      }
       actions={
         <ActionPanel>
           <Action
@@ -185,6 +426,7 @@ export default function Command() {
             icon={Icon.RotateClockwise}
             onAction={() => reinitializeVirtualMic(preferences.virtualMicDeviceName)}
           />
+          {layoutActions}
           <Action title="Refresh Clips" icon={Icon.ArrowClockwise} onAction={loadClips} />
         </ActionPanel>
       }
@@ -195,18 +437,19 @@ export default function Command() {
         <List.EmptyView title="No Clips Found" description="Add folders in Manage Clip Folders first." />
       ) : null}
 
-      {clips.map((clip) => (
+      {sortedClips.map((clip) => (
         <List.Item
           key={clip.path}
           icon={Icon.Music}
-          title={clip.name}
+          title={clip.title ?? clip.name}
+          accessories={clip.description ? [{ text: clip.description }] : undefined}
           subtitle={clip.folder}
           actions={
             <ActionPanel>
               <Action
                 title="Play Through Virtual Mic"
                 icon={Icon.Microphone}
-                onAction={() => playThroughVirtualMic(clip.path, preferences.virtualMicDeviceName)}
+                onAction={() => handlePlayClip(clip.path)}
               />
               <Action
                 title={relayRunning ? "Mic Relay Running" : "Start Mic Relay"}
@@ -251,6 +494,7 @@ export default function Command() {
                 icon={Icon.RotateClockwise}
                 onAction={() => reinitializeVirtualMic(preferences.virtualMicDeviceName)}
               />
+              {layoutActions}
               <Action.ToggleQuickLook title="Play Sound" icon={Icon.Play} />
               <Action.CopyToClipboard title="Copy File Path" content={clip.path} />
               <Action.OpenWith path={clip.path} />
@@ -258,17 +502,6 @@ export default function Command() {
             </ActionPanel>
           }
           quickLook={{ path: clip.path }}
-          detail={
-            <List.Item.Detail
-              metadata={
-                <List.Item.Detail.Metadata>
-                  <List.Item.Detail.Metadata.Label title="File" text={clip.name} />
-                  <List.Item.Detail.Metadata.Label title="Path" text={clip.path} />
-                  <List.Item.Detail.Metadata.Label title="Folder" text={clip.folder} />
-                </List.Item.Detail.Metadata>
-              }
-            />
-          }
         />
       ))}
     </List>
@@ -928,7 +1161,42 @@ function parseFolders(value: string) {
     .filter(Boolean);
 }
 
-function readAudioFiles(folderPath: string): ClipFile[] {
+function compareClips(a: ClipFile, b: ClipFile, sortOption: SortOption, clipPlayCounts: Record<string, number>) {
+  const titleA = (a.title ?? a.name).toLowerCase();
+  const titleB = (b.title ?? b.name).toLowerCase();
+  const fileA = a.name.toLowerCase();
+  const fileB = b.name.toLowerCase();
+  const folderA = a.folder.toLowerCase();
+  const folderB = b.folder.toLowerCase();
+  const frequencyA = clipPlayCounts[a.path] ?? 0;
+  const frequencyB = clipPlayCounts[b.path] ?? 0;
+
+  switch (sortOption) {
+    case "frequency-desc": {
+      const byFrequency = frequencyB - frequencyA;
+      return byFrequency !== 0 ? byFrequency : titleA.localeCompare(titleB);
+    }
+    case "title-desc":
+      return titleB.localeCompare(titleA);
+    case "file-asc":
+      return fileA.localeCompare(fileB);
+    case "file-desc":
+      return fileB.localeCompare(fileA);
+    case "folder-asc": {
+      const byFolder = folderA.localeCompare(folderB);
+      return byFolder !== 0 ? byFolder : titleA.localeCompare(titleB);
+    }
+    case "title-asc":
+    default:
+      return titleA.localeCompare(titleB);
+  }
+}
+
+function readAudioFiles(
+  folderPath: string,
+  configuredFolder: string,
+  metadataByFileName: Map<string, SoundboardMetadata>,
+): ClipFile[] {
   const files: ClipFile[] = [];
 
   try {
@@ -939,7 +1207,7 @@ function readAudioFiles(folderPath: string): ClipFile[] {
       const stats = statSync(fullPath);
 
       if (stats.isDirectory()) {
-        files.push(...readAudioFiles(fullPath));
+        files.push(...readAudioFiles(fullPath, configuredFolder, metadataByFileName));
         continue;
       }
 
@@ -952,10 +1220,14 @@ function readAudioFiles(folderPath: string): ClipFile[] {
         continue;
       }
 
+      const metadata = metadataByFileName.get(item);
       files.push({
         name: basename(item),
         path: fullPath,
         folder: folderPath,
+        configuredFolder,
+        title: metadata?.title?.trim() || undefined,
+        description: metadata?.description?.trim() || undefined,
       });
     }
   } catch {
@@ -963,4 +1235,52 @@ function readAudioFiles(folderPath: string): ClipFile[] {
   }
 
   return files;
+}
+
+function readSoundboardMetadataByFileName(folderPath: string): SoundboardMetadataReadResult {
+  const metadataPath = join(folderPath, ".soundboard.json");
+  if (!existsSync(metadataPath)) {
+    return { metadataByFileName: new Map<string, SoundboardMetadata>() };
+  }
+
+  try {
+    const raw = readFileSync(metadataPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return {
+        metadataByFileName: new Map<string, SoundboardMetadata>(),
+        warning: `${folderPath}: root must be a JSON array`,
+      };
+    }
+
+    const entries = parsed
+      .filter((item): item is Partial<SoundboardMetadata> => Boolean(item) && typeof item === "object")
+      .map((item) => ({
+        clipFileName: typeof item.clipFileName === "string" ? item.clipFileName.trim() : "",
+        title: typeof item.title === "string" ? item.title.trim() : "",
+        description: typeof item.description === "string" ? item.description.trim() : undefined,
+      }))
+      .filter((item) => item.clipFileName.length > 0 && item.title.length > 0);
+
+    /**
+     * Example `.soundboard.json` per configured folder:
+     * [
+     *   {
+     *     "clipFileName": "airhorn.mp3",
+     *     "title": "Air Horn",
+     *     "description": "Loud horn for dramatic moments"
+     *   },
+     *   {
+     *     "clipFileName": "drumroll.wav",
+     *     "title": "Drum Roll"
+     *   }
+     * ]
+     */
+    return { metadataByFileName: new Map(entries.map((entry) => [entry.clipFileName, entry])) };
+  } catch {
+    return {
+      metadataByFileName: new Map<string, SoundboardMetadata>(),
+      warning: `${folderPath}: invalid JSON`,
+    };
+  }
 }
